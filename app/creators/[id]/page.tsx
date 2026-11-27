@@ -18,7 +18,8 @@ import { SameGameStreamers } from "@/components/SameGameStreamers";
 import { loadStatsExtras, pickSelectedDay } from "@/lib/stats-extras";
 import { dayTitle } from "@/lib/daily";
 import { getAccountStats } from "@/lib/account-stats";
-import { getGamesByIds, PER_PAGE_NO_CACHE } from "@/lib/twitch";
+import { loadStatsSummary } from "@/lib/stats-summary";
+import { formatViewers, getGamesByIds, PER_PAGE_NO_CACHE } from "@/lib/twitch";
 
 /** 本人アカウントごとの配信の記録をまとめる。
  *  切り抜き・アーカイブの同接は本人の数字ではないので含めない。
@@ -60,6 +61,8 @@ async function loadCreatorStats(accounts: PlatformAccount[]) {
 
   return {
     stats: main?.stats ?? null,
+    // 数字とグラフを出しているアカウント（要約の順位・前の30日との比較もこのアカウントで出す）
+    mainAccountId: main?.account.id ?? null,
     mainLabel: main ? labelOf(main.account) : undefined,
     platforms: rows.map((r) => ({ label: labelOf(r.account), stats: r.stats })),
     games,
@@ -86,6 +89,31 @@ type Props = {
 // （DBへの問い合わせが2回走るのを防ぐ）
 const loadCreator = cache((id: number) => getCreator(id));
 
+// アカウントと配信の記録も、説明文（数字を入れる）と本体の両方で使うので1回にまとめる
+const loadAccounts = cache((id: number) => getCreatorAccounts(id));
+const loadStats = cache(async (id: number) =>
+  loadCreatorStats(await loadAccounts(id)),
+);
+
+/** 表示名とは別の呼び名。本人アカウントの名前とログイン名から、表示名と同じものを除いて最大3つ。
+ *  検索では「じゃすぱー」のように別の呼び名で調べられることが多いが、表示名（Jasper7se）しか
+ *  ページに無いと、その言葉がページの中に見つからない（2026-11-25。Search Console の検索語で確認）。
+ *  切り抜き・アーカイブのチャンネル名は本人の呼び名ではないので使わない */
+function aliasesOf(displayName: string, accounts: PlatformAccount[]) {
+  const norm = (s: string) => s.toLowerCase().replace(/\s/g, "");
+  const seen = new Set([norm(displayName)]);
+  const out: string[] = [];
+  for (const a of accounts) {
+    if (a.relation !== "self") continue;
+    for (const n of [a.display_name, a.login]) {
+      if (!n || seen.has(norm(n))) continue;
+      seen.add(norm(n));
+      out.push(n);
+    }
+  }
+  return out.slice(0, 3);
+}
+
 // ページごとの <title> と説明文。これが無いと全ページ同じタイトルになり、
 // 検索結果で区別がつかない
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
@@ -96,9 +124,23 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const creator = await loadCreator(creatorId);
   if (!creator) return { title: "見つかりません" };
 
-  // 「〇〇 同接」「〇〇 配信時間」で調べた人に見つけてもらえるよう、タイトルに入れる
-  const title = `${creator.display_name}の同接・配信時間・配信まとめ`;
-  const description = `${creator.display_name}の${PLATFORM_NAMES}をまとめて表示。直近30日の平均同接・最高同接・配信時間、プラットフォームごとの比較、人気クリップ、最近の動画がわかります。`;
+  const [accounts, { stats }] = await Promise.all([
+    loadAccounts(creatorId),
+    loadStats(creatorId),
+  ]);
+  const aliases = aliasesOf(creator.display_name, accounts);
+
+  // 「〇〇 同接」「〇〇 配信時間」で調べた人に見つけてもらえるよう、タイトルに入れる。
+  // 別の呼び名も1つだけ括弧で添える（長いと検索結果で途中が切れるため）
+  const name = aliases[0]
+    ? `${creator.display_name}（${aliases[0]}）`
+    : creator.display_name;
+  const title = `${name}の同接・配信時間・配信まとめ`;
+  // 説明文は検索結果に出る文。数字そのものを入れておくと、開く前に答えが分かる
+  const numbers = stats
+    ? `直近30日の平均同接は${formatViewers(stats.avgViewers)}人、最高同接は${formatViewers(stats.peakViewers)}人、配信時間は${stats.hoursLive}時間。`
+    : "";
+  const description = `${name}の${PLATFORM_NAMES}をまとめて表示。${numbers}日ごとの同接の推移、プラットフォームごとの比較、人気クリップ、最近の動画がわかります。`;
 
   return {
     title,
@@ -216,12 +258,18 @@ export default async function CreatorPage({ params, searchParams }: Props) {
   const creator = await loadCreator(creatorId);
   if (!creator) notFound();
 
-  const accounts = await getCreatorAccounts(creatorId);
+  const accounts = await loadAccounts(creatorId);
   // 動画・クリップ（各API）と配信の記録（DB）は独立しているので同時に取る
   const [contents, statsData] = await Promise.all([
     getCreatorContents(accounts),
-    loadCreatorStats(accounts),
+    loadStats(creatorId),
   ]);
+  const aliases = aliasesOf(creator.display_name, accounts);
+  // 要約の順位と前の30日との比較（数字を出しているアカウントで見る）
+  const summary =
+    statsData.mainAccountId !== null
+      ? await loadStatsSummary(statsData.mainAccountId, creatorId)
+      : undefined;
 
   const sortByRecent = sort === "recent";
   const selectedKind: Kind = kind === "video" || kind === "clip" ? kind : "all";
@@ -299,6 +347,11 @@ export default async function CreatorPage({ params, searchParams }: Props) {
           <h1 className="text-2xl font-bold text-gray-100">
             {creator.display_name}
           </h1>
+          {aliases.length > 0 && (
+            <p className="mt-1 text-sm text-gray-400">
+              別名: {aliases.join(" / ")}
+            </p>
+          )}
           <p className="mt-2 text-sm text-gray-400">
             {accounts.length}アカウントを統合表示
           </p>
@@ -375,6 +428,8 @@ export default async function CreatorPage({ params, searchParams }: Props) {
             : undefined
         }
         heatmap={extras?.heatmap}
+        name={creator.display_name}
+        summary={summary}
         dayHref={(d) => dayHref(d)}
         selectedDay={selectedDay}
         dayPanel={

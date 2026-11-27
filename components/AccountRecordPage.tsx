@@ -8,6 +8,7 @@ import {
   type AccountInfo,
 } from "@/lib/account-stats";
 import { loadStatsExtras, pickSelectedDay } from "@/lib/stats-extras";
+import { loadStatsSummary } from "@/lib/stats-summary";
 import { getAccountIcons } from "@/lib/platform-loaders";
 import { PLATFORMS, accountKey, toPlatformId } from "@/lib/platforms";
 import { formatViewers, formatDate } from "@/lib/twitch";
@@ -34,10 +35,11 @@ export async function AccountRecordPage({
   const info = PLATFORMS[ref.platform];
   const selfPath = info.accountPath(ref);
 
-  const [stats, streams, icons] = await Promise.all([
+  const [stats, streams, icons, summary] = await Promise.all([
     getAccountStats(account.id).catch(() => null),
     getRecentStreams(account.id).catch(() => []),
     getAccountIcons([ref]),
+    loadStatsSummary(account.id, account.creatorId),
   ]);
   const iconUrl = icons.get(accountKey(ref));
   const name = account.displayName;
@@ -115,6 +117,8 @@ export async function AccountRecordPage({
         stats={stats}
         games={new Map()}
         heatmap={extras.heatmap}
+        name={name}
+        summary={summary}
         dayHref={(d) => `${selfPath}?day=${d}`}
         selectedDay={selectedDay}
         dayPanel={

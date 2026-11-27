@@ -133,6 +133,7 @@ lib/
 ├── daily.ts                    日付ごとのまとめページのデータ（日本の配信者に絞る JAPAN_FILTER もここ）
 ├── streamer-list.ts            配信者タブの一覧（並び替え）と検索
 ├── stats-extras.ts             配信者ページの追加情報（時間帯・同じゲームの人・選んだ日の配信）を3ページ共通で取る
+├── stats-summary.ts            配信者ページの要約の材料（日本の配信者の中の平均同接の順位・前の30日との比較）。順位は1日1回作り置き（1回約73万行）
 ├── og.tsx                      OGP 画像の共通部品（日本語フォントの取得・ロゴ・枠・アイコン付きのランキング画像 rankingImage）
 ├── text.ts                     文字数（書記素）・切り詰め・配信タイトルを一覧向けに縮める shortTitle
 ├── play.ts                     ゲームの人数の記録と読み取り（Steam・Roblox 共通。play_titles / play_snapshots）

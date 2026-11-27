@@ -17,7 +17,8 @@ import {
   formatViewers,
   formatDate,
 } from "@/lib/twitch";
-import { getAccountId, getAccountStats } from "@/lib/account-stats";
+import { getAccountInfo, getAccountStats } from "@/lib/account-stats";
+import { loadStatsSummary } from "@/lib/stats-summary";
 import { StreamStats } from "@/components/StreamStats";
 import { DayStreams } from "@/components/DayStreams";
 import { SameGameStreamers } from "@/components/SameGameStreamers";
@@ -29,16 +30,26 @@ export const revalidate = 300;
 /** 配信の記録（DB）と、よく遊んだゲームの名前・画像（Twitch API）をまとめて取る。
  *  記録が無い人（日本語以外で上位800に入らない人など）は null */
 async function loadStats(twitchUserId: string) {
-  const accountId = await getAccountId("twitch", twitchUserId);
-  if (accountId === null)
-    return { accountId: null, stats: null, games: new Map() };
-  const stats = await getAccountStats(accountId);
+  const info = await getAccountInfo("twitch", twitchUserId);
+  if (info === null)
+    return {
+      accountId: null,
+      stats: null,
+      games: new Map(),
+      summary: undefined,
+    };
+  const accountId = info.id;
+  // 要約の順位は、名寄せ済みなら人単位で見るので creator_id も渡す
+  const [stats, summary] = await Promise.all([
+    getAccountStats(accountId),
+    loadStatsSummary(accountId, info.creatorId),
+  ]);
   // その人のよく遊ぶゲームの並びは人ごとに違い、作り置きしても使い回されないので毎回聞く
   const games = await getGamesByIds(
     stats?.topGames.map((g) => g.gameId) ?? [],
     PER_PAGE_NO_CACHE,
   ).catch(() => new Map());
-  return { accountId, stats, games };
+  return { accountId, stats, games, summary };
 }
 
 type Props = {
@@ -84,6 +95,7 @@ export default async function StreamerPage({ params, searchParams }: Props) {
       accountId: null,
       stats: null,
       games: new Map(),
+      summary: undefined,
     })),
   ]);
 
@@ -222,6 +234,8 @@ export default async function StreamerPage({ params, searchParams }: Props) {
         stats={statsData.stats}
         games={games}
         heatmap={extras?.heatmap}
+        name={user.display_name}
+        summary={statsData.summary}
         dayHref={(d) => `/streamers/${login}?day=${d}`}
         selectedDay={selectedDay}
         dayPanel={

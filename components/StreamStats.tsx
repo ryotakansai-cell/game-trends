@@ -2,6 +2,7 @@ import Image from "next/image";
 import Link from "next/link";
 import { HourHeatmap } from "@/components/HourHeatmap";
 import type { AccountStats } from "@/lib/account-stats";
+import type { StatsSummary } from "@/lib/stats-summary";
 import { boxArt, formatViewers, type TwitchGame } from "@/lib/twitch";
 
 const WEEKDAYS = ["日", "月", "火", "水", "木", "金", "土"];
@@ -183,6 +184,37 @@ function PeakChart({
   );
 }
 
+/** よく配信する時間帯を「夜（18〜24時）」のような言葉にする。
+ *  4つの時間帯のうち、配信していた回数の4割以上が入っている帯があるときだけ返す
+ *  （ばらけている人に1つの帯を言い切らないため） */
+function mainTimeBand(heatmap?: number[][]): string | null {
+  if (!heatmap) return null;
+  const bands = [
+    { label: "深夜（0〜6時）", from: 0 },
+    { label: "朝（6〜12時）", from: 6 },
+    { label: "昼（12〜18時）", from: 12 },
+    { label: "夜（18〜24時）", from: 18 },
+  ].map((b) => ({
+    label: b.label,
+    count: heatmap.reduce(
+      (sum, row) =>
+        sum + row.slice(b.from, b.from + 6).reduce((a, n) => a + n, 0),
+      0,
+    ),
+  }));
+  const total = bands.reduce((a, b) => a + b.count, 0);
+  if (total === 0) return null;
+  const top = bands.reduce((a, b) => (b.count > a.count ? b : a));
+  return top.count / total >= 0.4 ? top.label : null;
+}
+
+/** 前の30日と比べた増減（+12% / −8%）。差が1%未満なら「ほぼ同じ」 */
+function changeLabel(now: number, prev: number) {
+  const pct = Math.round(((now - prev) / prev) * 100);
+  if (pct === 0) return "前の30日とほぼ同じ";
+  return `前の30日より ${pct > 0 ? "+" : "−"}${Math.abs(pct)}%`;
+}
+
 /** 配信者ページの「配信の記録」欄。Twitch の配信者ページとクリエイターページで共用する */
 export function StreamStats({
   stats,
@@ -193,6 +225,8 @@ export function StreamStats({
   selectedDay,
   dayPanel,
   heatmap,
+  name,
+  summary,
 }: {
   stats: AccountStats | null;
   games: Map<string, TwitchGame>;
@@ -207,8 +241,17 @@ export function StreamStats({
   dayPanel?: React.ReactNode;
   /** よく配信する時間帯（曜日×時間の回数） */
   heatmap?: number[][];
+  /** 要約の文に入れる名前。渡したときだけ、数字の上に要約を出す */
+  name?: string;
+  /** 日本の配信者の中の順位と、前の30日の平均同接（lib/stats-summary.ts） */
+  summary?: StatsSummary;
 }) {
   const compared = platforms.filter((p) => p.stats !== null);
+  const topGame = stats?.topGames[0]
+    ? games.get(stats.topGames[0].gameId)?.name
+    : undefined;
+  const band = mainTimeBand(heatmap);
+  const prevAvg = summary?.prevAvg ?? null;
   return (
     <section className="mt-10">
       <h2 className="text-lg font-bold text-gray-200">
@@ -224,10 +267,39 @@ export function StreamStats({
         </p>
       ) : (
         <>
+          {/* 要約：「〇〇 同接」で検索して来た人に、表やグラフを読む前に文で答える。
+              数字はすぐ下のタイルと同じもの（言い換えているだけで、新しい計算はしない） */}
+          {name && (
+            <div className="mt-4">
+              <p className="text-sm leading-relaxed text-gray-200 sm:text-base">
+                {name}の直近30日の平均同接は
+                {formatViewers(stats.avgViewers)}人、最高同接は
+                {dayLabel(stats.peakDay, true)}の
+                {formatViewers(stats.peakViewers)}人。30日のうち
+                {stats.liveDays}日・合計{stats.hoursLive}時間配信
+                {/* 一番長いのが雑談や IRL（ゲームではない分類）の人もいるので「遊んだゲーム」とは書かない */}
+                {topGame && `し、一番長く配信していたのは${topGame}`}。
+                {band && `配信は${band}が多め。`}
+              </p>
+              {summary?.rank && (
+                <p className="mt-1.5 text-xs text-gray-500">
+                  日本の配信者で平均同接 {summary.rank.rank}位（
+                  {summary.rank.total.toLocaleString("ja-JP")}
+                  人中。直近30日に10時間以上配信した人で比べています）
+                </p>
+              )}
+            </div>
+          )}
+
           <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
             <StatTile
               label="平均同接"
               value={`${formatViewers(stats.avgViewers)}人`}
+              sub={
+                prevAvg !== null
+                  ? changeLabel(stats.avgViewers, prevAvg)
+                  : undefined
+              }
             />
             <StatTile
               label="最高同接"
