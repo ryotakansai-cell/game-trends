@@ -17,6 +17,26 @@ export const maxDuration = 60;
 /** 最後の配信からこの日数が過ぎたチャンネルは、監視リストから外す */
 const WATCH_DAYS = 30;
 
+/** RSS を読む順に並べる。上限で読み残すことがあるので、
+ *  - 名寄せ済みの本人は必ず先頭（配信者ページの統計を欠けさせないため）
+ *  - 残りは始める位置を1時間ごとに3分の1ずつずらす（毎回同じチャンネルが漏れないように。
+ *    1回に3分の1以上読めていれば、3時間で全員に届く） */
+function orderWatchChannels(
+  rows: Record<string, unknown>[],
+  now: Date,
+): string[] {
+  const self = new Set<string>();
+  const others = new Set<string>();
+  for (const r of rows) {
+    (Number(r.is_self) === 1 ? self : others).add(String(r.platform_id));
+  }
+  // 監視リストと名寄せの両方にいる人は2行になるので、二度読まないように除く
+  const rest = [...others].filter((id) => !self.has(id));
+  const hours = Math.floor(now.getTime() / 3600_000);
+  const start = Math.ceil(rest.length / 3) * (hours % 3);
+  return [...self, ...rest.slice(start), ...rest.slice(0, start)];
+}
+
 export async function GET(request: NextRequest) {
   // ① 合言葉チェック
   const auth = request.headers.get("authorization");
@@ -60,18 +80,23 @@ export async function GET(request: NextRequest) {
     ).toISOString();
     const watch = await db.execute({
       sql: `
-        SELECT a.platform_id
+        SELECT a.platform_id, 0 AS is_self
         FROM youtube_watch w JOIN accounts a ON a.id = w.account_id
         WHERE w.seen_days >= 2 AND w.last_live_at >= ?
         UNION
         -- creator_id の索引で名寄せ済みの人だけを引く（cron/snapshot と同じ理由）
-        SELECT platform_id FROM accounts INDEXED BY idx_accounts_creator
+        SELECT platform_id, 1 AS is_self FROM accounts INDEXED BY idx_accounts_creator
         WHERE platform = 'youtube' AND relation = 'self' AND creator_id IS NOT NULL
       `,
       args: [watchSince],
     });
-    const feeds = await getRecentVideoIdsFromFeeds(
-      watch.rows.map((r) => String(r.platform_id)),
+    const channelIds = orderWatchChannels(watch.rows, now);
+    const feeds = await getRecentVideoIdsFromFeeds(channelIds);
+    // この後で打ち切られても、RSS がどうだったかを後から追えるように先に残す。
+    // 2026-12 に収集が止まったとき、失敗の件数がどこにも無く、遅くなった理由を確かめられなかった
+    console.log(
+      `YouTube RSS: ${channelIds.length}件中 失敗${feeds.failed} 未読${feeds.skipped} ` +
+        `通信${feeds.requests}回 ${feeds.seconds}秒 ${JSON.stringify(feeds.failedByStatus)}`,
     );
 
     // ⑥ RSS の動画のうち、前に確かめて「済み」だったもの（普通の動画・配信終了）は除く。
@@ -123,11 +148,15 @@ export async function GET(request: NextRequest) {
       jp_keywords: [jpKeywordA, jpKeywordB],
       global_keyword: globalKeyword,
       searched: searchedIds.size,
-      watch_channels: watch.rows.length,
+      watch_channels: channelIds.length,
       // feed_failed が増えたら RSS が読めていない。内訳が 429 / 403 なら弾かれている、
       // 404 / 500 がまばらなら YouTube 側の不調（2026-10-11 に起きた）
       feed_failed: feeds.failed,
       feed_failed_by_status: feeds.failedByStatus,
+      // 0 でなければ、時間か通信回数の上限で読み残した。続くなら監視リストを減らすことを考える
+      feed_skipped_limit: feeds.skipped,
+      feed_requests: feeds.requests,
+      feed_seconds: feeds.seconds,
       feed_videos: feedIds.length,
       feed_skipped_done: done.size,
       known_pending: knownPending.rows.length,

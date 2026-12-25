@@ -139,6 +139,16 @@ export async function checkVideos(
   return result;
 }
 
+/** RSS の読み取りにかけてよい時間。cron から呼ぶ処理は15分で打ち切られるので、
+ *  後に続く確認と保存の時間を残して8分で切り上げる（ふだんは収集全体で3〜6分） */
+const FEED_TIME_LIMIT_MS = 8 * 60 * 1000;
+/** RSS に使ってよい通信回数（読み直しを含む）。Worker の1回の実行で使える回数には上限があり
+ *  （2026-12-19 に "Too many subrequests" で失敗した）、超えると後の保存もできなくなる。
+ *  有料プランの既定の1万回のうち、2,000回を後の処理に残す */
+const FEED_REQUEST_LIMIT = 8000;
+/** RSS 1件の返事を待つ時間 */
+const FEED_TIMEOUT_MS = 10 * 1000;
+
 /** チャンネルの RSS（新しい順に15件の動画一覧）から、最近公開された動画のIDを集める。
  *  名寄せ済みの配信者が配信中かを、キーワード検索に頼らず直接確かめるために使う。
  *  キーワード検索では引っかからないことが多く、2026-10 の実測で YouTube 本人アカウントを
@@ -148,7 +158,12 @@ export async function checkVideos(
  *  ここで集めたIDを checkVideos（50件で1ユニット）に渡すと、配信中か・済みかが分かる。
  *
  *  7日で区切るのは、予約枠を前もって作る配信者がいて、配信中の動画でも RSS 上の
- *  公開日時が最大5日前だったため（実測30件。24時間で区切ると9件を取りこぼした） */
+ *  公開日時が最大5日前だったため（実測30件。24時間で区切ると9件を取りこぼした）
+ *
+ *  時間か通信回数の上限に達したら、残りは読まずにそこまでの分を返す（skipped に件数）。
+ *  呼び出し元は読み終わった後に保存するので、欲張って Worker ごと打ち切られると1件も残らない
+ *  （2026-12 に監視リストが約6,000件に増え、15分の制限で毎日数時間ずつ欠けた）。
+ *  前から順に読むので、欠かしたくないチャンネルは先頭に置くこと */
 export async function getRecentVideoIdsFromFeeds(
   channelIds: string[],
   days = 7,
@@ -156,61 +171,98 @@ export async function getRecentVideoIdsFromFeeds(
   videoIds: string[];
   failed: number;
   failedByStatus: Record<string, number>;
+  skipped: number;
+  requests: number;
+  seconds: number;
 }> {
-  const since = Date.now() - days * 24 * 3600 * 1000;
+  const startedAt = Date.now();
+  const deadline = startedAt + FEED_TIME_LIMIT_MS;
+  const since = startedAt - days * 24 * 3600 * 1000;
   const videoIds: string[] = [];
   let failed = 0;
+  let requests = 0;
+  // 次に読むチャンネルの位置。下の6本の列で共有する
+  let next = 0;
   // 失敗の内訳（404 / 500 / 例外）。弾かれたのか YouTube 側の不調かを後から見分けるため
   const failedByStatus: Record<string, number> = {};
+
+  const hasBudget = () =>
+    Date.now() < deadline && requests < FEED_REQUEST_LIMIT;
+
+  function requestFeed(channelId: string) {
+    requests++;
+    return fetch(
+      `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`,
+      {
+        // 毎時の確認なので作り置きしない（R2 に100件以上の XML を溜めないため）
+        cache: "no-store",
+        // 返事が来ない接続を待ち続けると、その列が止まったままになるため
+        signal: AbortSignal.timeout(FEED_TIMEOUT_MS),
+      },
+    );
+  }
 
   // YouTube の RSS は、同じURLでも 200 / 404 / 500 がまばらに返る不安定な時期がある
   // （2026-10-11 に Cloudflare からも自宅からも大半が失敗した。他の開発者からも報告がある）。
   // 失敗したら1回だけ読み直す。何度も読み直しても戻りは小さかった（15件で4→6件）
   async function fetchFeed(channelId: string) {
-    const url = `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`;
-    // 毎時の確認なので作り置きしない（R2 に100件以上の XML を溜めないため）
-    const res = await fetch(url, { cache: "no-store" });
+    const res = await requestFeed(channelId);
     if (res.ok) return res;
+    // 中身を捨てないと接続が空かず、同時6本の枠を使ったままになる
     await res.body?.cancel();
     await new Promise((r) => setTimeout(r, 1000));
-    return fetch(url, { cache: "no-store" });
+    return hasBudget() ? requestFeed(channelId) : res;
   }
 
-  // Cloudflare Workers は同時に開ける接続が6本までなので、6件ずつ読む。
-  // 2026-10 に Cloudflare 上で783チャンネルを2回続けて読み、全件成功・約30秒だった
-  for (let i = 0; i < channelIds.length; i += 6) {
-    await Promise.all(
-      channelIds.slice(i, i + 6).map(async (channelId) => {
-        try {
-          const res = await fetchFeed(channelId);
-          if (!res.ok) {
-            failed++;
-            failedByStatus[res.status] = (failedByStatus[res.status] ?? 0) + 1;
-            await res.body?.cancel();
-            return;
-          }
-          const xml = await res.text();
-          // XML を丸ごと解析する部品は入れず、必要な2つのタグだけを正規表現で抜く。
-          // 1件の動画は <entry> ～ </entry> にまとまっている
-          for (const [entry] of xml.matchAll(/<entry>[\s\S]*?<\/entry>/g)) {
-            const id = entry.match(/<yt:videoId>([^<]+)<\/yt:videoId>/)?.[1];
-            const published = entry.match(
-              /<published>([^<]+)<\/published>/,
-            )?.[1];
-            if (id && published && Date.parse(published) >= since) {
-              videoIds.push(id);
-            }
-          }
-        } catch {
-          // 1チャンネル読めなくても、他のチャンネルの確認は続ける
-          failed++;
-          failedByStatus.error = (failedByStatus.error ?? 0) + 1;
+  async function readFeed(channelId: string) {
+    try {
+      const res = await fetchFeed(channelId);
+      if (!res.ok) {
+        failed++;
+        failedByStatus[res.status] = (failedByStatus[res.status] ?? 0) + 1;
+        // 読み直さなかったときは、すでに捨ててある
+        if (!res.bodyUsed) await res.body?.cancel();
+        return;
+      }
+      const xml = await res.text();
+      // XML を丸ごと解析する部品は入れず、必要な2つのタグだけを正規表現で抜く。
+      // 1件の動画は <entry> ～ </entry> にまとまっている
+      for (const [entry] of xml.matchAll(/<entry>[\s\S]*?<\/entry>/g)) {
+        const id = entry.match(/<yt:videoId>([^<]+)<\/yt:videoId>/)?.[1];
+        const published = entry.match(/<published>([^<]+)<\/published>/)?.[1];
+        if (id && published && Date.parse(published) >= since) {
+          videoIds.push(id);
         }
-      }),
-    );
+      }
+    } catch (e) {
+      // 1チャンネル読めなくても、他のチャンネルの確認は続ける。
+      // 時間切れは YouTube が遅いしるしなので、ほかの例外と分けて数える
+      failed++;
+      const kind =
+        e instanceof Error && e.name === "TimeoutError" ? "timeout" : "error";
+      failedByStatus[kind] = (failedByStatus[kind] ?? 0) + 1;
+    }
   }
 
-  return { videoIds, failed, failedByStatus };
+  // Cloudflare Workers は同時に開ける接続が6本までなので、6本の列で読む。
+  // 以前は「6件読み終わるまで待って次の6件」だったが、1件でも失敗すると読み直しの1秒を
+  // 6件全部が待つことになり、約1,000組で最大17分かかる形だった。列ごとに進めれば他は待たない
+  await Promise.all(
+    Array.from({ length: 6 }, async () => {
+      while (next < channelIds.length && hasBudget()) {
+        await readFeed(channelIds[next++]);
+      }
+    }),
+  );
+
+  return {
+    videoIds,
+    failed,
+    failedByStatus,
+    skipped: channelIds.length - next,
+    requests,
+    seconds: Math.round((Date.now() - startedAt) / 1000),
+  };
 }
 
 /** 日本向け検索で使うキーワードのローテーション候補 */
