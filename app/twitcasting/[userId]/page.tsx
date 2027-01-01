@@ -1,7 +1,7 @@
 import { cache } from "react";
 import type { Metadata } from "next";
 import { notFound, redirect } from "next/navigation";
-import { getAccountInfo } from "@/lib/account-stats";
+import { getAccountInfo, searchRobots } from "@/lib/account-stats";
 import { AccountRecordPage } from "@/components/AccountRecordPage";
 
 export const revalidate = 300;
@@ -45,6 +45,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
     title,
     description,
     alternates: { canonical: `/twitcasting/${userId}` },
+    robots: await searchRobots("twitcasting", userId),
     openGraph: { title, description, url: `/twitcasting/${userId}` },
   };
 }

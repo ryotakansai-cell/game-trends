@@ -17,7 +17,11 @@ import {
   formatViewers,
   formatDate,
 } from "@/lib/twitch";
-import { getAccountInfo, getAccountStats } from "@/lib/account-stats";
+import {
+  getAccountInfo,
+  getAccountStats,
+  searchRobots,
+} from "@/lib/account-stats";
 import { loadStatsSummary } from "@/lib/stats-summary";
 import { StreamStats } from "@/components/StreamStats";
 import { DayStreams } from "@/components/DayStreams";
@@ -75,6 +79,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
     title,
     description,
     alternates: { canonical: `/streamers/${login}` },
+    robots: await searchRobots("twitch", user.id),
     openGraph: { title, description, url: `/streamers/${login}` },
   };
 }

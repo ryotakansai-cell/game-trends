@@ -1,7 +1,8 @@
+import type { Metadata } from "next";
 import { unstable_cache } from "next/cache";
 import { getDbClient } from "@/lib/db";
 import { jstDay } from "@/lib/snapshot-range";
-import { JAPAN_FILTER, getDayRange } from "@/lib/daily";
+import { JAPAN_FILTER, getDayRange, shiftDay } from "@/lib/daily";
 import { PLATFORMS, toPlatformId, type PlatformId } from "@/lib/platforms";
 
 /** グラフの1日分。配信しなかった日は peak = 0 */
@@ -66,31 +67,85 @@ export async function getAccountInfo(
   };
 }
 
-/** sitemap に載せる配信者。直近 days 日の配信時間が長い順に、名寄せしていない人だけ。
+/** 検索エンジンに載せる配信者の基準。sitemap（載せてほしいページの一覧）と、
+ *  各ページの noindex（載せないでという指定）の両方がこれを使う。
+ *  別々に書くと「sitemap では勧めているのに、ページは noindex」という食い違いが起きる。
+ *
+ *  2026-10 下旬から sukinote.com のページが Google にほぼ出なくなった。以前の sitemap は配信時間の長い順で、
+ *  900人のうち約6割が平均同接100人未満だった（2027-01-01 に実測）。名前で検索される見込みの薄い
+ *  ページが大半だと、サイト全体の評価を下げると考えて絞る。300人・5日は Google の基準ではなくこちらの判断 */
+const SEARCH_RULE = { days: 14, minLiveDays: 5, minAvgViewers: 300 };
+
+/** 基準で見る期間の最初の日。今日からではなく「集計がある最新の日」から数える。
+ *  今日から数えると、毎日の集計が何日も止まったときに全員が基準を割り、全ページが noindex になる */
+async function searchRuleSince(): Promise<string | null> {
+  const range = await getDayRange();
+  return range ? shiftDay(range.last, -(SEARCH_RULE.days - 1)) : null;
+}
+
+/** sitemap に載せる配信者。検索に載せる基準を満たす人を、平均同接の多い順に、名寄せしていない人だけ。
  *  名寄せ済みの人は統合ページ（/creators/[id]）が載るので、同じ人を二重に載せない。
  *  Twitch は日本語の配信者、YouTube は日本向けの検索で見つかった監視リストのチャンネルに絞る */
 export async function getTopUnlinkedAccounts(
   platform: PlatformId,
   limit: number,
-  days = 14,
 ): Promise<{ platformId: string; login: string | null }[]> {
+  const since = await searchRuleSince();
+  if (since === null) return [];
   const db = getDbClient();
-  const since = jstDay(new Date(Date.now() - days * 24 * 3600 * 1000));
   const filter = PLATFORMS[platform].japanAccountSql;
   const r = await db.execute({
-    sql: `SELECT a.platform_id, a.login, SUM(d.hours_live) AS hours
+    sql: `SELECT a.platform_id, a.login, AVG(d.avg_viewers) AS viewers
           FROM daily_stats d
           JOIN accounts a ON a.id = d.account_id
           WHERE d.day >= ? AND a.platform = ? AND a.creator_id IS NULL AND ${filter}
           GROUP BY a.id
-          ORDER BY hours DESC
+          HAVING COUNT(*) >= ? AND AVG(d.avg_viewers) >= ?
+          ORDER BY viewers DESC
           LIMIT ?`,
-    args: [since, platform, limit],
+    args: [
+      since,
+      platform,
+      SEARCH_RULE.minLiveDays,
+      SEARCH_RULE.minAvgViewers,
+      limit,
+    ],
   });
   return r.rows.map((row) => ({
     platformId: String(row.platform_id),
     login: row.login ? String(row.login) : null,
   }));
+}
+
+/** 配信者ページの metadata.robots。検索に載せる基準に届かない人は noindex にする。
+ *  ページは今までどおり見られ、リンクもたどってもらう（follow）。
+ *  robots.txt で止めないのは、読めないと noindex の指定も Google に伝わらないため。
+ *  DB が読めないときは何も指定しない（一時的な不調で、載せたいページまで検索から消さないため） */
+export async function searchRobots(
+  platform: PlatformId,
+  platformId: string,
+): Promise<Metadata["robots"]> {
+  try {
+    const since = await searchRuleSince();
+    if (since === null) return undefined;
+    const db = getDbClient();
+    // CROSS JOIN は「左の accounts から読め」の指示。1人分（最大14行）だけ読めば済む
+    const r = await db.execute({
+      sql: `SELECT COUNT(*) AS days, AVG(d.avg_viewers) AS viewers
+            FROM accounts a
+            CROSS JOIN daily_stats d
+            WHERE a.platform = ? AND a.platform_id = ? AND ${PLATFORMS[platform].japanAccountSql}
+              AND d.account_id = a.id AND d.day >= ?`,
+      args: [platform, platformId, since],
+    });
+    const row = r.rows[0];
+    const worthy =
+      Number(row?.days ?? 0) >= SEARCH_RULE.minLiveDays &&
+      Number(row?.viewers ?? 0) >= SEARCH_RULE.minAvgViewers;
+    return worthy ? undefined : { index: false, follow: true };
+  } catch {
+    return undefined;
+  }
 }
 
 export type PastStream = {

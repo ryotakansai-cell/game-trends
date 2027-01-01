@@ -50,7 +50,7 @@ type PlatformInfo = {
   /** 日本の配信とみなす条件（SQL。accounts を a、live_snapshots を l と書く）。
    *  急上昇の「日本」タブで使う */
   japanLiveSql: string;
-  /** 日本の配信者とみなす条件（SQL。accounts を a と書く）。sitemap に載せる人を選ぶのに使う */
+  /** 日本の配信者とみなす条件（SQL。accounts を a と書く）。sitemap に載せる人と、noindex にしない人を選ぶのに使う */
   japanAccountSql: string;
   /** ライブランキングの更新間隔（説明文に出す） */
   liveUpdate: string;
@@ -61,8 +61,8 @@ type PlatformInfo = {
   snapshotMinute: number;
   /** 配信者ページの動画カードに付ける印の色 */
   badgeClass: string;
-  /** sitemap に載せる配信者の数（名寄せしていない人を、直近の配信時間が長い順に）。
-   *  全員を載せても、配信の少ない人のページは検索で来る人がほぼいない */
+  /** sitemap に載せる配信者の数の上限（名寄せしていない人を、平均同接の多い順に）。
+   *  誰を載せるかの基準は lib/account-stats.ts の SEARCH_RULE。基準を満たす人がこれより少なければ、その人数だけ載る */
   sitemapAccounts: number;
 };
 
@@ -87,7 +87,7 @@ export const PLATFORMS: Record<PlatformId, PlatformInfo> = {
     rising: { windowHours: 3, minViewers: 200 },
     snapshotMinute: 23,
     badgeClass: "bg-purple-700/90",
-    sitemapAccounts: 500,
+    sitemapAccounts: 200,
   },
   youtube: {
     label: "YouTube",
@@ -105,14 +105,18 @@ export const PLATFORMS: Record<PlatformId, PlatformInfo> = {
       `https://i.ytimg.com/vi/${contentId}/hqdefault.jpg`,
     // YouTube は言語を持たないので、日本向けの検索・監視リストで見つかった記録（region='jp'）で見る
     japanLiveSql: "l.region = 'jp'",
-    japanAccountSql: "a.id IN (SELECT account_id FROM youtube_watch)",
+    // IN (SELECT …) だと、1人を確かめるだけでも監視リストを丸ごと（約1.2万行）読む。
+    // EXISTS なら1人分で17行（2027-01-01 の実測。結果は同じ）
+    japanAccountSql:
+      "EXISTS (SELECT 1 FROM youtube_watch w WHERE w.account_id = a.id)",
     liveUpdate: "毎時",
     // キーワードの入れ替えで記録が飛び飛びになるので、24時間前の記録を前後6時間から探す。
     // 11人規模から収集できているので広めに拾う
     rising: { windowHours: 6, minViewers: 50 },
     snapshotMinute: 38,
     badgeClass: "bg-red-700/90",
-    sitemapAccounts: 200,
+    // 基準を満たす人が約700人いる（2027-01-01）。全部載せると sitemap の大半が YouTube になるので上位に絞る
+    sitemapAccounts: 150,
   },
   twitcasting: {
     label: "ツイキャス",
